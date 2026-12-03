@@ -17,6 +17,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.Locale;
+import java.util.concurrent.CompletableFuture;
 
 
 /**
@@ -28,11 +29,13 @@ public final class Pty {
   private final PTYInputStream myIn;
   private final PTYOutputStream myOut;
   private final Object myFDLock = new Object();
-  private final Object mySelectLock = new Object();
-  private final int[] myPipe = new int[2];
+  private final Object myCloseLock = new Object();
+  private final int[] myPipe = new int[]{-1, -1};
+  private int myActiveIo;
+  private CompletableFuture<Void> myIoFinished = CompletableFuture.completedFuture(null);
 
-  private volatile int myMaster;
-  private volatile int mySlaveFD;
+  private volatile int myMaster = -1;
+  private volatile int mySlaveFD = -1;
 
   private static final boolean useSelect = isOSXLessThanOrEqualTo106();
 
@@ -65,7 +68,7 @@ public final class Pty {
     myMaster = masterSlave.getFirst();
     mySlaveName = masterSlave.getSecond();
 
-    if (mySlaveName == null) {
+    if (myMaster < 0 || mySlaveName == null) {
       throw new IOException("Util.exception.cannotCreatePty");
     }
 
@@ -78,7 +81,15 @@ public final class Pty {
 
     myIn = new PTYInputStream(this);
     myOut = new PTYOutputStream(this);
-    CLibrary.pipe(myPipe);
+    if (CLibrary.pipe(myPipe) < 0 || CLibrary.setNonBlocking(myMaster) < 0 ||
+        CLibrary.setNonBlocking(myPipe[1]) < 0) {
+      int error = CLibrary.errno();
+      CLibrary.close(myMaster);
+      if (mySlaveFD >= 0) CLibrary.close(mySlaveFD);
+      for (int fd : myPipe) if (fd >= 0) CLibrary.close(fd);
+      myMaster = mySlaveFD = myPipe[0] = myPipe[1] = -1;
+      throw new IOException("Cannot configure PTY " + mySlaveName + " for cancellable IO: errno " + error);
+    }
   }
 
   public String getSlaveName() {
@@ -184,30 +195,30 @@ public final class Pty {
   }
 
   public void close() throws IOException {
-    if (myMaster != -1) {
+    synchronized (myCloseLock) {
+      int master;
+      CompletableFuture<Void> finished;
       synchronized (myFDLock) {
-        if (myMaster != -1) {
-          int fd = myMaster;
-          myMaster = -1;
-          int status = close0(fd);
-          if (status == -1) {
-            throw new IOException("Close error");
-          }
+        master = myMaster;
+        if (master == -1) return;
+        myMaster = -1;
+        finished = myIoFinished;
+      }
+      // Signal before waiting. IO claims keep descriptor numbers alive until each poll/syscall ends.
+      breakRead();
+      finished.join();
+      IOException failure = null;
+      int[] descriptors = new int[]{master, mySlaveFD, myPipe[0], myPipe[1]};
+      mySlaveFD = myPipe[0] = myPipe[1] = -1;
+      for (int fd : descriptors) {
+        if (fd >= 0 && CLibrary.close(fd) < 0) {
+          IOException error = new IOException("Cannot close PTY " + mySlaveName +
+                                              " descriptor " + fd + ": errno " + CLibrary.errno());
+          if (failure == null) failure = error;
+          else failure.addSuppressed(error);
         }
       }
-    }
-
-    if (mySlaveFD != -1) {
-      synchronized (myFDLock) {
-        if (mySlaveFD != -1) {
-          int fd = mySlaveFD;
-          mySlaveFD = -1;
-          int status = CLibrary.close(fd);
-          if (status == -1) {
-            throw new IOException("Close error");
-          }
-        }
-      }
+      if (failure != null) throw failure;
     }
   }
 
@@ -217,37 +228,43 @@ public final class Pty {
     super.finalize();
   }
 
-  private int close0(int fd) throws IOException {
-    int ret = CLibrary.close(fd);
-
-    breakRead();
-
-    synchronized (mySelectLock) {
-      CLibrary.close(myPipe[0]);
-      CLibrary.close(myPipe[1]);
-      myPipe[0] = -1;
-      myPipe[1] = -1;
+  void breakRead() {
+    synchronized (myCloseLock) {
+      if (myPipe[1] >= 0) CLibrary.write(myPipe[1], new byte[1], 1);
     }
-
-    return ret;
   }
 
-  void breakRead() {
-    CLibrary.write(myPipe[1], new byte[1], 1);
+  private int beginIo() {
+    synchronized (myFDLock) {
+      if (myMaster == -1) return -1;
+      if (myActiveIo++ == 0) myIoFinished = new CompletableFuture<>();
+      return myMaster;
+    }
+  }
+
+  private void endIo() {
+    synchronized (myFDLock) {
+      if (--myActiveIo == 0) myIoFinished.complete(null);
+    }
   }
 
   int read(byte[] buf, int len) throws IOException {
-    int fd = myMaster;
+    int fd = beginIo();
     if (fd == -1) return -1;
-
-    boolean haveBytes;
-    synchronized (mySelectLock) {
-      if (myPipe[0] == -1) return -1;
-
-      haveBytes = useSelect ? select(myPipe[0], fd) : poll(myPipe[0], fd);
+    try {
+      while (!isClosed()) {
+        boolean ready = useSelect ? select(myPipe[0], fd) : poll(myPipe[0], fd);
+        if (!ready || isClosed()) return -1;
+        int count = CLibrary.read(fd, buf, len);
+        if (count >= 0) return count;
+        int error = CLibrary.errno();
+        if (error != CLibrary.EAGAIN && error != CLibrary.EINTR) return -1;
+      }
+      return -1;
     }
-
-    return haveBytes ? CLibrary.read(fd, buf, len) : -1;
+    finally {
+      endIo();
+    }
   }
 
   @SuppressWarnings("SpellCheckingInspection")
@@ -271,8 +288,45 @@ public final class Pty {
     return set.FD_ISSET(fd);
   }
 
-  int write(byte[] buf, int len) {
-    return CLibrary.write(myMaster, buf, len);
+  int write(byte[] buf, int offset, int len) throws IOException {
+    int fd = beginIo();
+    if (fd == -1) throw new IOException("Cannot write to a closed PTY");
+    try {
+      byte[] chunk = new byte[Math.min(len, 8192)];
+      int total = 0;
+      while (total < len) {
+        int remaining = Math.min(chunk.length, len - total);
+        System.arraycopy(buf, offset + total, chunk, 0, remaining);
+        while (remaining > 0) {
+          if (isClosed()) throw new IOException("Cannot write to a closed PTY");
+          Pollfd[] descriptors = new Pollfd[]{
+            new Pollfd(myPipe[0], CLibrary.POLLIN), new Pollfd(fd, CLibrary.POLLOUT)
+          };
+          int ready = CLibrary.poll(descriptors, -1);
+          if (isClosed() || descriptors[0].getRevents() != 0) {
+            throw new IOException("Cannot write to a closed PTY");
+          }
+          if (ready < 0) {
+            int error = CLibrary.errno();
+            if (error == CLibrary.EAGAIN || error == CLibrary.EINTR) continue;
+            throw new IOException("Cannot wait to write to PTY " + mySlaveName + ": errno " + error);
+          }
+          int written = CLibrary.write(fd, chunk, remaining);
+          if (written < 0) {
+            int error = CLibrary.errno();
+            if (error == CLibrary.EAGAIN || error == CLibrary.EINTR) continue;
+            throw new IOException("Cannot write to PTY " + mySlaveName + ": errno " + error);
+          }
+          total += written;
+          remaining -= written;
+          if (remaining > 0 && written > 0) System.arraycopy(chunk, written, chunk, 0, remaining);
+        }
+      }
+      return total;
+    }
+    finally {
+      endIo();
+    }
   }
 
 }

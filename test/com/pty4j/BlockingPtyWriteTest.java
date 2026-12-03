@@ -1,6 +1,7 @@
 package com.pty4j;
 
 import org.junit.Test;
+import org.junit.BeforeClass;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
@@ -11,6 +12,9 @@ import java.util.concurrent.atomic.*;
 import static org.junit.Assert.*;
 
 public class BlockingPtyWriteTest {
+  @BeforeClass public static void configureNativeLibrary() {
+    TestUtil.setLocalPtyLib();
+  }
   @Test public void closeReleasesAllBlockedWriters() throws Exception {
     // Each case owns a fresh terminal. Exercise both descriptor-preservation settings.
     for (boolean preserve : new boolean[]{true, false}) {
@@ -33,7 +37,17 @@ public class BlockingPtyWriteTest {
         while(System.nanoTime()<end){int now=count.get();if(now!=previous){previous=now;changed=System.nanoTime();}if(Files.exists(dir.resolve("queued"))&&now>0&&System.nanoTime()-changed>=TimeUnit.MILLISECONDS.toNanos(200)){stalled=true;break;}Thread.sleep(10);}
         assertTrue("Real terminal input must fill before checking close",stalled);
         stop.set(true);
-        callers.submit(()->{try{output.close();}catch(IOException e){throw new UncheckedIOException(e);}}).get(5,TimeUnit.SECONDS);
+        callers.submit(()->{
+          Thread.currentThread().interrupt();
+          try {
+            output.close();
+            assertTrue("Close must retain the caller interrupt flag", Thread.currentThread().isInterrupted());
+          } catch(IOException e) {
+            throw new UncheckedIOException(e);
+          } finally {
+            Thread.interrupted();
+          }
+        }).get(5,TimeUnit.SECONDS);
         for(Future<?> writer:writers){
           try{writer.get(5,TimeUnit.SECONDS);}catch(TimeoutException e){throw new AssertionError("Closing a full PTY must release every writer\n"+stacks(),e);}
         }
