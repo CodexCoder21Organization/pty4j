@@ -69,3 +69,10 @@ The operating systems currently supported by pty4j are: Linux, OSX, Windows and 
 The code in this library is licensed under Eclipse Public License, version 
 1.0 and can be found online at: <http://www.eclipse.org/legal/epl-v10.html>.
 
+
+## Unix output and close
+
+Writing to the process output stream delivers the complete requested byte-array
+slice. If the child stops reading, a write waits for input space. Closing either
+PTY stream cancels pending writes with an `IOException` and releases the terminal;
+close also works when its caller has already been interrupted. Closing again is safe.

@@ -11,6 +11,7 @@ internal object CLibrary {
   const val O_WRONLY: Int = 0x00000001
   const val O_RDWR: Int = 0x00000002
   const val POLLIN: Short = 0x00000001
+  const val POLLOUT: Short = 0x00000004
   const val EINTR: Int = 0x00000004
 
   @JvmField
@@ -36,6 +37,18 @@ internal object CLibrary {
 
   @JvmStatic
   fun close(fd: Int): Int = libc.close(fd)
+
+  @JvmStatic
+  fun setNonBlocking(fd: Int): Int {
+    val flags = libc.fcntl(fd, 3)
+    if (flags < 0) return flags
+    val nonBlocking = when {
+      Platform.isLinux() -> 0x800
+      Platform.isSolaris() -> 0x80
+      else -> 0x4
+    }
+    return libc.fcntl(fd, 4, flags or nonBlocking)
+  }
 
   @JvmStatic
   fun read(fd: Int, buf: ByteArray, len: Int): Int {
@@ -96,6 +109,8 @@ private interface CLibraryNative : Library {
 
   // https://pubs.opengroup.org/onlinepubs/009604499/functions/close.html
   fun close(fd: Int): Int
+
+  fun fcntl(fd: Int, command: Int, vararg arguments: Any): Int
 
   // https://pubs.opengroup.org/onlinepubs/009604599/functions/read.html
   fun read(fd: Int, buf: ByteArray, len: size_t): ssize_t
